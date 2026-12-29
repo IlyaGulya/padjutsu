@@ -26,11 +26,8 @@ impl<'a> ActionRunner<'a> {
     }
 
     fn send(&self, cmd: PerformerCmd) {
-        // Non-blocking: if the worker queue is full (worker stuck on a slow
-        // CGEventPost), drop the command. For movement/scroll the next tick
-        // produces a fresh state; for keys this is rare and acceptable.
         if let Err(e) = self.worker.try_send(cmd) {
-            print_error!("performer queue full, dropping command: {e:?}");
+            print_error!("performer enqueue failed: {e:?}");
         }
     }
 
@@ -97,8 +94,14 @@ impl<'a> ActionRunner<'a> {
                 };
                 self.send(PerformerCmd::MouseRelease(enigo_button));
             }
-            Effect::MouseMove { dx, dy } => {
-                self.send(PerformerCmd::MouseMove { dx, dy });
+            Effect::MouseMove {
+                dx,
+                dy,
+                stick_changed_at,
+            } => {
+                if let Err(e) = self.worker.try_send_move(dx, dy, stick_changed_at) {
+                    print_error!("movement enqueue failed: {e:?}");
+                }
             }
             Effect::Scroll { h, v } => {
                 if h != 0.0 {

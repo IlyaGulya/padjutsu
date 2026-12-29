@@ -17,6 +17,8 @@ use crate::metrics::Metrics;
 use crate::types::{Axis, AxisSnapshot, Button, ControllerId, ControllerInfo};
 
 const AXIS_POLL_INTERVAL: Duration = Duration::from_millis(8);
+const DISCONNECTED_POLL_INTERVAL: Duration = Duration::from_millis(32);
+const AXIS_QUEUE_LIMIT: usize = 4096;
 const SDL_AXES: [SdlAxis; 6] = [
     SdlAxis::LeftX,
     SdlAxis::LeftY,
@@ -191,10 +193,7 @@ pub(crate) fn start_runtime_thread(
             for i in 0..num_joysticks {
                 if controller_subsystem.is_game_controller(i) {
                     if let Ok(controller) = controller_subsystem.open(i) {
-                        let id: ControllerId = match joystick_subsystem.open(i) {
-                            Ok(js) => js.instance_id() as ControllerId,
-                            Err(_) => i as ControllerId,
-                        };
+                        let id = controller.instance_id();
                         let info = ControllerInfo {
                             id,
                             name: controller.name().to_string(),
@@ -238,160 +237,22 @@ pub(crate) fn start_runtime_thread(
         }
 
         loop {
-            // Wait for an SDL event or timeout to reduce idle CPU usage
-            if let Some(event) = event_pump.wait_event_timeout(1) {
-                match event {
-                    Event::ControllerDeviceAdded { which, .. } => {
-                        if let Ok(controller) = controller_subsystem.open(which) {
-                            let id: ControllerId =
-                                match joystick_subsystem.open(which) {
-                                    Ok(js) => js.instance_id() as ControllerId,
-                                    Err(_) => which as ControllerId,
-                                };
-                            let info = ControllerInfo {
-                                id,
-                                name: controller.name().to_string(),
-                                vendor_id: controller.vendor_id().unwrap_or(0),
-                                product_id: controller.product_id().unwrap_or(0),
-                                supports_rumble: controller.has_rumble(),
-                            };
-                            controllers.insert(id, controller);
-                            if let Ok(mut map) = inner.controllers_info.write() {
-                                map.insert(id, info.clone());
-                            }
-                            broadcast(&inner, ControllerEvent::Connected(info));
-                        }
-                    }
-                    Event::ControllerDeviceRemoved { which, .. } => {
-                        let id: ControllerId = which as ControllerId;
-                        controllers.remove(&id);
-                        joysticks.remove(&id);
-                        haptics.remove(&id);
-                        trigger_state.remove(&id);
-                        button_state.remove(&id);
-                        if let Ok(mut map) = inner.controllers_info.write() {
-                            map.remove(&id);
-                        }
-                        broadcast(&inner, ControllerEvent::Disconnected(id));
-                    }
-                    Event::ControllerButtonDown { which, button, .. } => {
-                        if let Some(btn) = map_sdl_button(button) {
-                            let id = which as ControllerId;
-                            let emitted =
-                                button_state.entry(id).or_default().insert(btn);
-                            record_raw_button_metric(true, emitted);
-                            if emitted {
-                                broadcast(
-                                    &inner,
-                                    ControllerEvent::ButtonPressed {
-                                        id,
-                                        button: btn,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    Event::ControllerButtonUp { which, button, .. } => {
-                        if let Some(btn) = map_sdl_button(button) {
-                            let id = which as ControllerId;
-                            let emitted = button_state
-                                .get_mut(&id)
-                                .is_some_and(|s| s.remove(&btn));
-                            record_raw_button_metric(false, emitted);
-                            if emitted {
-                                broadcast(
-                                    &inner,
-                                    ControllerEvent::ButtonReleased {
-                                        id,
-                                        button: btn,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    Event::ControllerAxisMotion {
-                        which, axis, value, ..
-                    } => {
-                        const THRESHOLD: i16 = 20000;
-                        let id = which as ControllerId;
-                        let entry =
-                            trigger_state.entry(id).or_insert((false, false));
-
-                        // Emit analog event for all axes
-                        if let Some(mapped) = map_sdl_axis(axis) {
-                            let norm = (value as f32) / (i16::MAX as f32);
-                            broadcast(
-                                &inner,
-                                ControllerEvent::AxisMotion {
-                                    id,
-                                    axis: mapped,
-                                    value: norm,
-                                },
-                            );
-                        }
-
-                        // Preserve trigger-as-button semantics for compatibility
-                        match axis {
-                            SdlAxis::TriggerLeft => {
-                                let pressed = value > THRESHOLD;
-                                if pressed && !entry.0 {
-                                    broadcast(
-                                        &inner,
-                                        ControllerEvent::ButtonPressed {
-                                            id,
-                                            button: Button::LeftTrigger,
-                                        },
-                                    );
-                                    entry.0 = true;
-                                } else if !pressed && entry.0 {
-                                    broadcast(
-                                        &inner,
-                                        ControllerEvent::ButtonReleased {
-                                            id,
-                                            button: Button::LeftTrigger,
-                                        },
-                                    );
-                                    entry.0 = false;
-                                }
-                            }
-                            SdlAxis::TriggerRight => {
-                                let pressed = value > THRESHOLD;
-                                if pressed && !entry.1 {
-                                    broadcast(
-                                        &inner,
-                                        ControllerEvent::ButtonPressed {
-                                            id,
-                                            button: Button::RightTrigger,
-                                        },
-                                    );
-                                    entry.1 = true;
-                                } else if !pressed && entry.1 {
-                                    broadcast(
-                                        &inner,
-                                        ControllerEvent::ButtonReleased {
-                                            id,
-                                            button: Button::RightTrigger,
-                                        },
-                                    );
-                                    entry.1 = false;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ => {}
-                }
-                // Drain any additional queued events quickly
-                for ev in event_pump.poll_iter() {
-                    match ev {
+            // SDL2-compat can keep polling internally even on a long timeout.
+            // Sleep outside SDL only while waiting for a device to appear.
+            let disconnected = controllers.is_empty() && joysticks.is_empty();
+            let first = if disconnected {
+                thread::sleep(DISCONNECTED_POLL_INTERVAL);
+                event_pump.poll_event()
+            } else {
+                event_pump.wait_event_timeout(1)
+            };
+            if let Some(first) = first {
+                for event in std::iter::once(first).chain(event_pump.poll_iter()) {
+                    match event {
                         Event::ControllerDeviceAdded { which, .. } => {
                             if let Ok(controller) = controller_subsystem.open(which)
                             {
-                                let id: ControllerId =
-                                    match joystick_subsystem.open(which) {
-                                        Ok(js) => js.instance_id() as ControllerId,
-                                        Err(_) => which as ControllerId,
-                                    };
+                                let id = controller.instance_id();
                                 let info = ControllerInfo {
                                     id,
                                     name: controller.name().to_string(),
@@ -405,6 +266,16 @@ pub(crate) fn start_runtime_thread(
                                 }
                                 broadcast(&inner, ControllerEvent::Connected(info));
                             }
+                        }
+                        Event::JoyDeviceRemoved { which, .. }
+                            if joysticks.contains_key(&which) =>
+                        {
+                            joysticks.remove(&which);
+                            haptics.remove(&which);
+                            if let Ok(mut map) = inner.controllers_info.write() {
+                                map.remove(&which);
+                            }
+                            broadcast(&inner, ControllerEvent::Disconnected(which));
                         }
                         Event::ControllerDeviceRemoved { which, .. } => {
                             let id: ControllerId = which as ControllerId;
@@ -460,6 +331,8 @@ pub(crate) fn start_runtime_thread(
                             let id = which as ControllerId;
                             let entry =
                                 trigger_state.entry(id).or_insert((false, false));
+
+                            // Emit analog event for all axes
                             if let Some(mapped) = map_sdl_axis(axis) {
                                 let norm = (value as f32) / (i16::MAX as f32);
                                 broadcast(
@@ -471,6 +344,8 @@ pub(crate) fn start_runtime_thread(
                                     },
                                 );
                             }
+
+                            // Preserve trigger-as-button semantics for compatibility
                             match axis {
                                 SdlAxis::TriggerLeft => {
                                     let pressed = value > THRESHOLD;
@@ -557,7 +432,7 @@ pub(crate) fn start_runtime_thread(
                 Instant::now(),
             );
 
-            metrics_tick();
+            metrics_tick(disconnected);
             runtime_progress.fetch_add(1, Ordering::Relaxed);
         }
     });
@@ -614,7 +489,9 @@ fn poll_axis_snapshots(
     last_poll: &mut Instant,
     now: Instant,
 ) {
-    if now.saturating_duration_since(*last_poll) < AXIS_POLL_INTERVAL {
+    if controllers.is_empty()
+        || now.saturating_duration_since(*last_poll) < AXIS_POLL_INTERVAL
+    {
         return;
     }
     *last_poll = now;
@@ -632,7 +509,10 @@ fn poll_axis_snapshots(
 
     if let Ok(mut snapshots) = inner.controller_axes.write() {
         for (id, axes) in polled {
-            snapshots.insert(id, axes);
+            let snapshot = snapshots.entry(id).or_default();
+            for (index, value) in axes.into_iter().enumerate() {
+                snapshot.update(index, value, now);
+            }
         }
     }
 }
@@ -643,41 +523,47 @@ thread_local! {
 
 fn broadcast(inner: &Inner, event: ControllerEvent) {
     use crossbeam_channel::TrySendError;
+    let received = Instant::now();
     if let Ok(mut snapshots) = inner.controller_axes.write() {
         match &event {
             ControllerEvent::Connected(info) => {
-                snapshots.entry(info.id).or_insert([0.0; Axis::ALL.len()]);
+                snapshots.entry(info.id).or_default();
             }
             ControllerEvent::Disconnected(id) => {
                 snapshots.remove(id);
             }
             ControllerEvent::AxisMotion { id, axis, value } => {
-                snapshots.entry(*id).or_insert([0.0; Axis::ALL.len()])
-                    [axis.index()] = *value;
+                snapshots.entry(*id).or_default().update(
+                    axis.index(),
+                    *value,
+                    received,
+                );
             }
             ControllerEvent::ButtonPressed { .. }
             | ControllerEvent::ButtonReleased { .. } => {}
         }
     }
-    if let Ok(mut snapshots) = inner.controller_buttons.write() {
-        match &event {
-            ControllerEvent::Connected(info) => {
-                snapshots
-                    .entry(info.id)
-                    .or_insert([false; Button::ALL.len()]);
+    if !matches!(event, ControllerEvent::AxisMotion { .. }) {
+        if let Ok(mut snapshots) = inner.controller_buttons.write() {
+            match &event {
+                ControllerEvent::Connected(info) => {
+                    snapshots
+                        .entry(info.id)
+                        .or_insert([false; Button::ALL.len()]);
+                }
+                ControllerEvent::Disconnected(id) => {
+                    snapshots.remove(id);
+                }
+                ControllerEvent::ButtonPressed { id, button } => {
+                    snapshots.entry(*id).or_insert([false; Button::ALL.len()])
+                        [button.index()] = true;
+                }
+                ControllerEvent::ButtonReleased { id, button } => {
+                    snapshots.entry(*id).or_insert([false; Button::ALL.len()])
+                        [button.index()] = false;
+                }
+                ControllerEvent::AxisMotion { .. } => {}
             }
-            ControllerEvent::Disconnected(id) => {
-                snapshots.remove(id);
-            }
-            ControllerEvent::ButtonPressed { id, button } => {
-                snapshots.entry(*id).or_insert([false; Button::ALL.len()])
-                    [button.index()] = true;
-            }
-            ControllerEvent::ButtonReleased { id, button } => {
-                snapshots.entry(*id).or_insert([false; Button::ALL.len()])
-                    [button.index()] = false;
-            }
-            ControllerEvent::AxisMotion { .. } => {}
         }
     }
     if crate::metrics::is_enabled() {
@@ -685,7 +571,7 @@ fn broadcast(inner: &Inner, event: ControllerEvent) {
             let mut m = m.borrow_mut();
             match &event {
                 ControllerEvent::AxisMotion { axis, .. } => {
-                    m.record_axis(*axis, Instant::now())
+                    m.record_axis(*axis, received)
                 }
                 ControllerEvent::ButtonPressed { .. }
                 | ControllerEvent::ButtonReleased { .. } => m.record_button(),
@@ -700,13 +586,23 @@ fn broadcast(inner: &Inner, event: ControllerEvent) {
     };
     let mut subscriber_drops = 0;
     if let Ok(mut subs) = inner.subscribers.lock() {
-        subs.retain(|tx| match tx.try_send(event.clone()) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) => {
+        subs.retain(|tx| {
+            // Snapshots recover skipped motion. Never skip a release or let it
+            // overtake its press by sending it through a different channel.
+            if matches!(event, ControllerEvent::AxisMotion { .. })
+                && tx.len() >= AXIS_QUEUE_LIMIT
+            {
                 subscriber_drops += 1;
-                true
+                return true;
             }
-            Err(TrySendError::Disconnected(_)) => false, // remove subscriber
+            match tx.try_send(event.clone()) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    subscriber_drops += 1;
+                    true
+                }
+                Err(TrySendError::Disconnected(_)) => false, // remove subscriber
+            }
         });
     }
     if subscriber_drops > 0 {
@@ -719,11 +615,11 @@ fn broadcast(inner: &Inner, event: ControllerEvent) {
 }
 
 /// Periodic metrics flush — called from the SDL event loop on every iteration.
-fn metrics_tick() {
+fn metrics_tick(disconnected: bool) {
     if crate::metrics::is_enabled() {
         METRICS.with(|m| {
             let mut metrics = m.borrow_mut();
-            metrics.record_loop_tick(Instant::now());
+            metrics.record_loop_tick(Instant::now(), disconnected);
             metrics.maybe_report();
         });
     }
@@ -744,6 +640,58 @@ mod tests {
     use crossbeam_channel::{bounded, unbounded};
 
     use super::*;
+
+    #[test]
+    fn saturated_axis_queue_preserves_ordered_button_and_disconnect_events() {
+        let (cmd_tx, _cmd_rx) = unbounded();
+        let (tx, rx) = unbounded();
+        let inner = Inner {
+            subscribers: Mutex::new(vec![tx]),
+            controllers_info: RwLock::new(AHashMap::new()),
+            controller_axes: RwLock::new(AHashMap::new()),
+            controller_buttons: RwLock::new(AHashMap::new()),
+            cmd_tx,
+        };
+        for _ in 0..=AXIS_QUEUE_LIMIT {
+            broadcast(
+                &inner,
+                ControllerEvent::AxisMotion {
+                    id: 7,
+                    axis: Axis::LeftX,
+                    value: 0.4,
+                },
+            );
+        }
+        broadcast(
+            &inner,
+            ControllerEvent::ButtonPressed {
+                id: 7,
+                button: Button::A,
+            },
+        );
+        broadcast(
+            &inner,
+            ControllerEvent::ButtonReleased {
+                id: 7,
+                button: Button::A,
+            },
+        );
+        broadcast(&inner, ControllerEvent::Disconnected(7));
+        assert_eq!(rx.len(), AXIS_QUEUE_LIMIT + 3);
+        let mut tail = rx.try_iter().skip(AXIS_QUEUE_LIMIT);
+        assert!(matches!(
+            tail.next(),
+            Some(ControllerEvent::ButtonPressed { .. })
+        ));
+        assert!(matches!(
+            tail.next(),
+            Some(ControllerEvent::ButtonReleased { .. })
+        ));
+        assert!(matches!(
+            tail.next(),
+            Some(ControllerEvent::Disconnected(7))
+        ));
+    }
 
     #[test]
     fn latest_axis_snapshot_bypasses_a_full_subscriber_queue() {
@@ -767,7 +715,20 @@ mod tests {
         );
 
         let snapshots = inner.controller_axes.read().unwrap();
-        assert_eq!(snapshots[&7][Axis::LeftX.index()], 0.75);
+        assert_eq!(snapshots[&7].values[Axis::LeftX.index()], 0.75);
+        assert!(snapshots[&7].changed[0].is_some());
+    }
+
+    #[test]
+    fn polling_and_trigger_input_do_not_refresh_stick_age() {
+        let mut axes = crate::manager::TimedAxes::default();
+        let first = Instant::now();
+        let next = first + Duration::from_millis(8);
+        axes.update(Axis::LeftY.index(), 0.5, first);
+        axes.update(Axis::LeftY.index(), 0.5, next);
+        axes.update(Axis::LeftTrigger.index(), 1.0, next);
+        axes.update(Axis::RightX.index(), 0.7, next);
+        assert_eq!(axes.changed, [Some(first), Some(next)]);
     }
 
     #[test]

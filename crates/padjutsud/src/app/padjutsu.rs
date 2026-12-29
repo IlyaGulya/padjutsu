@@ -11,7 +11,8 @@ use padjutsu_gamepad::{
     ControllerInfo,
 };
 use padjutsu_workspace::{
-    ButtonAction, ControllerSettings, Profile, StickMode, StickSide,
+    ButtonAction, ControllerSettings, MouseButton, Profile, RawModifierKey,
+    StickMode, StickSide,
 };
 
 use crate::{app::ButtonPhase, print_debug, print_info};
@@ -59,7 +60,34 @@ enum ButtonRepeatDirective {
         delay_ms: u64,
         interval_ms: u64,
     },
-    Stop,
+}
+
+// A release belongs to the binding that actually fired, even if focus or the
+// profile changes while the button is held.
+#[derive(PartialEq, Eq)]
+enum HeldOutput {
+    Key(KeyCombo),
+    Mouse(MouseButton),
+    Modifier(RawModifierKey),
+}
+
+impl HeldOutput {
+    fn from_press(effect: &Effect) -> Option<Self> {
+        match effect {
+            Effect::KeyPress(key) => Some(Self::Key(key.clone())),
+            Effect::MousePress { button } => Some(Self::Mouse(*button)),
+            Effect::RawModifierPress(key) => Some(Self::Modifier(*key)),
+            _ => None,
+        }
+    }
+
+    fn release(self) -> Effect {
+        match self {
+            Self::Key(key) => Effect::KeyRelease(key),
+            Self::Mouse(button) => Effect::MouseRelease { button },
+            Self::Modifier(key) => Effect::RawModifierRelease(key),
+        }
+    }
 }
 
 pub struct Padjutsu {
@@ -70,6 +98,7 @@ pub struct Padjutsu {
     sticks: RefCell<StickProcessor>,
     axes_scratch: Vec<(ControllerId, [f32; 6])>,
     button_repeats: AHashMap<(ControllerId, Bitmask<Button>), ButtonRepeatTask>,
+    holds: AHashMap<(ControllerId, Bitmask<Button>), HeldOutput>,
 }
 
 impl Default for Padjutsu {
@@ -88,6 +117,7 @@ impl Padjutsu {
             sticks: RefCell::new(StickProcessor::new()),
             axes_scratch: Vec::new(),
             button_repeats: AHashMap::new(),
+            holds: AHashMap::new(),
         }
     }
 
@@ -235,6 +265,12 @@ impl Padjutsu {
         }
     }
 
+    pub fn sync_stick_times(&self, id: ControllerId, changed: [Option<Instant>; 2]) {
+        if self.is_known(id) {
+            self.sticks.borrow_mut().sync_stick_times(id, changed);
+        }
+    }
+
     /// Replace queued axis history with the latest state read directly by the
     /// gamepad runtime. Returns true when stale local state was corrected.
     pub fn sync_axis_snapshot(
@@ -297,10 +333,39 @@ impl Padjutsu {
         })
     }
 
-    pub fn on_controller_disconnected(&mut self, id: ControllerId) {
+    pub fn on_controller_disconnected(&mut self, id: ControllerId) -> Vec<Effect> {
         self.sticks.borrow_mut().release_all_for(id);
-        // Clear any active button repeat tasks for this controller
-        self.button_repeats.retain(|(cid, _), _| *cid != id);
+        let mut effects = Vec::new();
+        self.release_matching(|cid, _| cid == id, |effect| effects.push(effect));
+        effects
+    }
+
+    pub fn release_all_buttons(&mut self) -> Vec<Effect> {
+        for state in self.controllers.values_mut() {
+            state.pressed = Bitmask::empty();
+        }
+        let mut effects = Vec::new();
+        self.release_matching(|_, _| true, |effect| effects.push(effect));
+        effects
+    }
+
+    fn release_matching(
+        &mut self,
+        matches: impl Fn(ControllerId, &Bitmask<Button>) -> bool,
+        mut sink: impl FnMut(Effect),
+    ) {
+        self.button_repeats
+            .retain(|(cid, target), _| !matches(*cid, target));
+        while let Some(&key) = self
+            .holds
+            .keys()
+            .find(|(cid, target)| matches(*cid, target))
+        {
+            let output = self.holds.remove(&key).expect("existing hold");
+            if !self.holds.values().any(|other| *other == output) {
+                sink(output.release());
+            }
+        }
     }
 
     fn is_precision_active(&self, bindings: Option<&CompiledStickRules>) -> bool {
@@ -583,6 +648,18 @@ impl Padjutsu {
         mut sink: F,
     ) {
         print_debug!("handle button - {id} {button:?} {phase:?}");
+        if phase == ButtonPhase::Released {
+            if let Some(state) = self.controllers.get_mut(&id) {
+                let mapped = *state.mapping.mapping.get(&button).unwrap_or(&button);
+                state.pressed.remove(mapped);
+                let pressed = state.pressed;
+                self.release_matching(
+                    |cid, target| cid == id && !pressed.is_superset(target),
+                    sink,
+                );
+            }
+            return;
+        }
         if self.binding.is_blacklisted() {
             print_debug!(
                 "ignoring button for blacklisted app {}",
@@ -608,22 +685,16 @@ impl Padjutsu {
         // snapshot before change
         let prev_pressed = state.pressed;
 
-        if phase == ButtonPhase::Pressed {
-            state.pressed.insert(button);
-        } else {
-            state.pressed.remove(button);
-        }
+        state.pressed.insert(button);
 
         // snapshot after change — drop mutable borrow of controllers after this
         let now_pressed = state.pressed;
 
-        let transitions = Self::resolve_button_transitions(
+        let transitions = Self::resolve_button_presses(
             button_rules,
             prev_pressed,
             now_pressed,
-            phase,
             id,
-            button,
             rumble,
         );
 
@@ -651,51 +722,14 @@ impl Padjutsu {
         effects
     }
 
-    fn resolve_button_transitions(
+    fn resolve_button_presses(
         button_rules: &padjutsu_workspace::ButtonRules,
         prev_pressed: Bitmask<Button>,
         now_pressed: Bitmask<Button>,
-        phase: ButtonPhase,
         id: ControllerId,
-        _button: Button,
         rumble: bool,
     ) -> Vec<ButtonTransition> {
         let mut transitions = Vec::new();
-
-        if phase == ButtonPhase::Released {
-            for (target, rule) in button_rules.iter() {
-                let was = prev_pressed.is_superset(target);
-                let is_now = now_pressed.is_superset(target);
-                if !was || is_now {
-                    continue;
-                }
-
-                let mut effects = Vec::new();
-                let repeat = match rule.action.clone() {
-                    ButtonAction::Keystroke(_) => ButtonRepeatDirective::Stop,
-                    ButtonAction::HoldKeystroke(k) => {
-                        effects.push(Effect::KeyRelease((*k).clone()));
-                        ButtonRepeatDirective::None
-                    }
-                    ButtonAction::HoldClick(btn) => {
-                        effects.push(Effect::MouseRelease { button: btn });
-                        ButtonRepeatDirective::None
-                    }
-                    ButtonAction::RawModifier(key) => {
-                        effects.push(Effect::RawModifierRelease(key));
-                        ButtonRepeatDirective::None
-                    }
-                    _ => ButtonRepeatDirective::None,
-                };
-                transitions.push(ButtonTransition {
-                    target: *target,
-                    effects,
-                    repeat,
-                });
-            }
-
-            return transitions;
-        }
 
         // First pass: find max_bits among rules that should fire
         let mut max_bits: u32 = 0;
@@ -723,65 +757,60 @@ impl Padjutsu {
             if !fire || target.count() != max_bits {
                 continue;
             }
-            match phase {
-                ButtonPhase::Pressed => {
-                    let mut effects = Vec::new();
-                    if let Some(ms) = rule.vibrate {
-                        if rumble {
-                            effects.push(Effect::Rumble { id, ms: ms as u32 });
-                        }
-                    }
-                    let repeat = match rule.action.clone() {
-                        ButtonAction::Keystroke(k) => {
-                            effects.push(Effect::KeyTap((*k).clone()));
-                            ButtonRepeatDirective::Start {
-                                key: (*k).clone(),
-                                delay_ms: rule
-                                    .repeat_delay_ms
-                                    .unwrap_or(DEFAULT_REPEAT_DELAY_MS),
-                                interval_ms: rule
-                                    .repeat_interval_ms
-                                    .unwrap_or(DEFAULT_REPEAT_INTERVAL_MS),
-                            }
-                        }
-                        ButtonAction::HoldKeystroke(k) => {
-                            effects.push(Effect::KeyPress((*k).clone()));
-                            ButtonRepeatDirective::None
-                        }
-                        ButtonAction::TapKeystroke(k) => {
-                            effects.push(Effect::KeyTap((*k).clone()));
-                            ButtonRepeatDirective::None
-                        }
-                        ButtonAction::Macros(m) => {
-                            effects.push(Effect::Macros(m));
-                            ButtonRepeatDirective::None
-                        }
-                        ButtonAction::Shell(s) => {
-                            print_debug!("shell command: {}", s);
-                            effects.push(Effect::Shell(s));
-                            ButtonRepeatDirective::None
-                        }
-                        ButtonAction::MouseClick { button, click_type } => {
-                            effects.push(Effect::MouseClick { button, click_type });
-                            ButtonRepeatDirective::None
-                        }
-                        ButtonAction::HoldClick(btn) => {
-                            effects.push(Effect::MousePress { button: btn });
-                            ButtonRepeatDirective::None
-                        }
-                        ButtonAction::RawModifier(key) => {
-                            effects.push(Effect::RawModifierPress(key));
-                            ButtonRepeatDirective::None
-                        }
-                    };
-                    transitions.push(ButtonTransition {
-                        target: *target,
-                        effects,
-                        repeat,
-                    });
+            let mut effects = Vec::new();
+            if let Some(ms) = rule.vibrate {
+                if rumble {
+                    effects.push(Effect::Rumble { id, ms: ms as u32 });
                 }
-                ButtonPhase::Released => unreachable!(),
             }
+            let repeat = match rule.action.clone() {
+                ButtonAction::Keystroke(k) => {
+                    effects.push(Effect::KeyTap((*k).clone()));
+                    ButtonRepeatDirective::Start {
+                        key: (*k).clone(),
+                        delay_ms: rule
+                            .repeat_delay_ms
+                            .unwrap_or(DEFAULT_REPEAT_DELAY_MS),
+                        interval_ms: rule
+                            .repeat_interval_ms
+                            .unwrap_or(DEFAULT_REPEAT_INTERVAL_MS),
+                    }
+                }
+                ButtonAction::HoldKeystroke(k) => {
+                    effects.push(Effect::KeyPress((*k).clone()));
+                    ButtonRepeatDirective::None
+                }
+                ButtonAction::TapKeystroke(k) => {
+                    effects.push(Effect::KeyTap((*k).clone()));
+                    ButtonRepeatDirective::None
+                }
+                ButtonAction::Macros(m) => {
+                    effects.push(Effect::Macros(m));
+                    ButtonRepeatDirective::None
+                }
+                ButtonAction::Shell(s) => {
+                    print_debug!("shell command: {}", s);
+                    effects.push(Effect::Shell(s));
+                    ButtonRepeatDirective::None
+                }
+                ButtonAction::MouseClick { button, click_type } => {
+                    effects.push(Effect::MouseClick { button, click_type });
+                    ButtonRepeatDirective::None
+                }
+                ButtonAction::HoldClick(btn) => {
+                    effects.push(Effect::MousePress { button: btn });
+                    ButtonRepeatDirective::None
+                }
+                ButtonAction::RawModifier(key) => {
+                    effects.push(Effect::RawModifierPress(key));
+                    ButtonRepeatDirective::None
+                }
+            };
+            transitions.push(ButtonTransition {
+                target: *target,
+                effects,
+                repeat,
+            });
         }
 
         transitions
@@ -794,6 +823,13 @@ impl Padjutsu {
         sink: &mut F,
     ) {
         for effect in transition.effects {
+            if let Some(output) = HeldOutput::from_press(&effect) {
+                let already_down = self.holds.values().any(|other| *other == output);
+                self.holds.insert((id, transition.target), output);
+                if already_down {
+                    continue;
+                }
+            }
             sink(effect);
         }
 
@@ -814,9 +850,6 @@ impl Padjutsu {
                         delay_done: false,
                     },
                 );
-            }
-            ButtonRepeatDirective::Stop => {
-                self.button_repeats.remove(&(id, transition.target));
             }
         }
     }
@@ -936,31 +969,91 @@ mod axis_snapshot_tests {
                 repeat_interval_ms: Some(50),
             },
         );
-        let press = Padjutsu::resolve_button_transitions(
-            &rules,
-            Bitmask::new(&[Button::LeftTrigger]),
-            target,
-            ButtonPhase::Pressed,
-            7,
-            Button::A,
-            false,
-        );
-        let release = Padjutsu::resolve_button_transitions(
-            &rules,
-            target,
-            Bitmask::new(&[Button::A]),
-            ButtonPhase::Released,
-            7,
-            Button::LeftTrigger,
-            false,
-        );
+        let mut app = with_rules(rules);
+        app.on_button_effects(7, Button::LeftTrigger, ButtonPhase::Pressed);
+        app.on_button_effects(7, Button::A, ButtonPhase::Pressed);
+        assert!(app.button_repeats.contains_key(&(7, target)));
+        app.on_button_effects(7, Button::LeftTrigger, ButtonPhase::Released);
+        assert!(app.button_repeats.is_empty());
+    }
 
-        assert_eq!(press[0].target, target);
-        assert_eq!(release[0].target, target);
+    fn with_rules(buttons: padjutsu_workspace::ButtonRules) -> Padjutsu {
+        let mut app = Padjutsu::new();
+        let mut rules = AHashMap::new();
+        rules.insert(
+            "common".into(),
+            padjutsu_workspace::AppRules {
+                buttons,
+                ..Default::default()
+            },
+        );
+        app.set_workspace(Profile {
+            controllers: Default::default(),
+            blacklist: Default::default(),
+            rules,
+            shell: None,
+        });
+        app.add_controller(controller_info(7));
+        app
+    }
+
+    fn rule(action: ButtonAction) -> ButtonRule {
+        ButtonRule {
+            action,
+            vibrate: None,
+            repeat_delay_ms: None,
+            repeat_interval_ms: None,
+        }
+    }
+
+    #[test]
+    fn releasing_chord_does_not_release_shadowed_mouse_button() {
+        let mut rules = padjutsu_workspace::ButtonRules::new();
+        rules.insert(
+            Bitmask::new(&[Button::A]),
+            rule(ButtonAction::HoldClick(MouseButton::Left)),
+        );
+        rules.insert(
+            Bitmask::new(&[Button::LeftTrigger, Button::A]),
+            rule(ButtonAction::RawModifier(RawModifierKey::RCommand)),
+        );
+        let mut app = with_rules(rules);
+        app.on_button_effects(7, Button::LeftTrigger, ButtonPhase::Pressed);
+        app.on_button_effects(7, Button::A, ButtonPhase::Pressed);
+        app.set_active_app("other");
+        app.set_workspace(with_rules(Default::default()).workspace.unwrap());
+        let up = app.on_button_effects(7, Button::A, ButtonPhase::Released);
         assert!(matches!(
-            press[0].repeat,
-            ButtonRepeatDirective::Start { .. }
+            up.as_slice(),
+            [Effect::RawModifierRelease(RawModifierKey::RCommand)]
         ));
-        assert!(matches!(release[0].repeat, ButtonRepeatDirective::Stop));
+        assert!(app.release_all_buttons().is_empty());
+    }
+
+    #[test]
+    fn disconnect_releases_only_last_owner_of_a_drag() {
+        let mut rules = padjutsu_workspace::ButtonRules::new();
+        rules.insert(
+            Bitmask::new(&[Button::A]),
+            rule(ButtonAction::HoldClick(MouseButton::Left)),
+        );
+        let mut app = with_rules(rules);
+        app.add_controller(controller_info(8));
+        assert!(matches!(
+            app.on_button_effects(7, Button::A, ButtonPhase::Pressed)
+                .as_slice(),
+            [Effect::MousePress { .. }]
+        ));
+        assert!(app
+            .on_button_effects(8, Button::A, ButtonPhase::Pressed)
+            .is_empty());
+        assert!(app.on_controller_disconnected(7).is_empty());
+        assert!(matches!(
+            app.on_controller_disconnected(8).as_slice(),
+            [Effect::MouseRelease {
+                button: MouseButton::Left
+            }]
+        ));
+        assert!(app.release_all_buttons().is_empty());
     }
 }

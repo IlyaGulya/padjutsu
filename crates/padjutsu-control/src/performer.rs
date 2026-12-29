@@ -26,11 +26,21 @@ pub(crate) struct MouseMoveObservation {
 /// wall-clock changes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MouseTrace {
+    pub(crate) generation: u64,
+    pub(crate) stick_changed_at: Option<std::time::Instant>,
+    pub(crate) cursor_before: Option<CursorSample>,
     pub(crate) first_sequence: u64,
     pub(crate) last_sequence: u64,
     pub(crate) command_count: usize,
     pub(crate) input_enqueued_at: std::time::Instant,
     pub(crate) performer_started_at: std::time::Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CursorSample {
+    at: std::time::Instant,
+    position: (i32, i32),
+    display_epoch: u64,
 }
 
 /// Wrap a CG/Cocoa-using closure in a macOS autorelease pool so any
@@ -145,7 +155,7 @@ mod relative_mouse {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
+    use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
     use core_graphics::{
         display::{CGDisplay, CGPoint, CGRect},
         event::{
@@ -156,7 +166,7 @@ mod relative_mouse {
     use enigo::{Button, InputError, InputResult};
     use objc2_app_kit::NSEvent;
 
-    use super::{MouseMoveObservation, MouseTrace};
+    use super::{CursorSample, MouseMoveObservation, MouseTrace};
     use crate::virtual_hid::{NativeHidSink, VirtualHidMouse};
 
     const RESYNC_AFTER_IDLE: Duration = Duration::from_millis(50);
@@ -243,7 +253,7 @@ mod relative_mouse {
 
     impl MouseEventDelivery {
         pub(super) fn spawn(generation: Arc<AtomicU64>) -> Self {
-            let (tx, rx) = bounded(DELIVERY_QUEUE_CAPACITY);
+            let (tx, rx) = unbounded();
             let stop = Arc::new(AtomicBool::new(false));
             let submitted = Arc::new(AtomicU64::new(0));
             let dropped = Arc::new(AtomicU64::new(0));
@@ -291,7 +301,9 @@ mod relative_mouse {
                 enqueued_at: Instant::now(),
                 trace,
             };
-            if self.tx.try_send(DeliveryMessage::Move(command)).is_err() {
+            if self.tx.len() >= DELIVERY_QUEUE_CAPACITY
+                || self.tx.try_send(DeliveryMessage::Move(command)).is_err()
+            {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -304,21 +316,21 @@ mod relative_mouse {
             &self,
             command: ButtonCommand,
         ) -> InputResult<()> {
-            if self
-                .tx
-                .send_timeout(
-                    DeliveryMessage::Button(ButtonDeliveryCommand {
-                        command,
-                        enqueued_at: Instant::now(),
-                    }),
-                    Duration::from_millis(4),
-                )
-                .is_err()
+            // Keep holds in order even when the movement budget is exhausted.
+            if matches!(command, ButtonCommand::Click(..))
+                && self.tx.len() >= DELIVERY_QUEUE_CAPACITY
             {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 return Err(InputError::Simulate("mouse delivery queue is full"));
             }
-            Ok(())
+            self.tx
+                .send(DeliveryMessage::Button(ButtonDeliveryCommand {
+                    command,
+                    enqueued_at: Instant::now(),
+                }))
+                .map_err(|_| {
+                    InputError::Simulate("mouse delivery worker disconnected")
+                })
         }
     }
 
@@ -610,7 +622,65 @@ mod relative_mouse {
         }
     }
 
+    // Reuse the next pre-submit cursor read. The interval includes sampling
+    // delay and may include movement from another pointing device.
+    struct PendingCursor {
+        generation: u64,
+        changed: Instant,
+        before: CursorSample,
+        posted: Instant,
+    }
+
+    #[derive(Default)]
+    struct InputTiming {
+        to_enqueue: DeliveryTimingStats,
+        to_post: DeliveryTimingStats,
+        to_progress: DeliveryTimingStats,
+        unchanged: u64,
+    }
+
+    impl InputTiming {
+        fn observe(&mut self, previous: Option<PendingCursor>, trace: MouseTrace) {
+            let (Some(previous), Some(sample)) = (previous, trace.cursor_before)
+            else {
+                return;
+            };
+            if previous.generation != trace.generation
+                || sample.at < previous.posted
+                || sample.display_epoch != previous.before.display_epoch
+            {
+                return;
+            }
+            if sample.position != previous.before.position {
+                self.to_progress
+                    .record(sample.at.saturating_duration_since(previous.changed));
+            } else {
+                self.unchanged += 1;
+            }
+        }
+
+        fn posted(
+            &mut self,
+            trace: MouseTrace,
+            posted: Instant,
+        ) -> Option<PendingCursor> {
+            let changed = trace.stick_changed_at?;
+            self.to_enqueue
+                .record(trace.input_enqueued_at.saturating_duration_since(changed));
+            self.to_post
+                .record(posted.saturating_duration_since(changed));
+            Some(PendingCursor {
+                generation: trace.generation,
+                changed,
+                before: trace.cursor_before?,
+                posted,
+            })
+        }
+    }
+
     struct DeliveryMetrics {
+        input: InputTiming,
+        post_failures: u64,
         started_at: Instant,
         post: DeliveryTimingStats,
         queue_age: DeliveryTimingStats,
@@ -659,6 +729,8 @@ mod relative_mouse {
     impl DeliveryMetrics {
         fn new() -> Self {
             Self {
+                input: InputTiming::default(),
+                post_failures: 0,
                 started_at: Instant::now(),
                 post: DeliveryTimingStats::default(),
                 queue_age: DeliveryTimingStats::default(),
@@ -745,10 +817,10 @@ mod relative_mouse {
                 .saturating_duration_since(trace.performer_started_at);
             let delivery_queue =
                 delivery_started_at.saturating_duration_since(delivery_enqueued_at);
-            let end_to_end = delivery_started_at.elapsed().saturating_add(
-                delivery_started_at
-                    .saturating_duration_since(trace.input_enqueued_at),
-            );
+            // Retain the legacy field for the incident classifier. It ends at
+            // the local write (virtual HID) or CGEventPost (Quartz).
+            let end_to_end = (delivery_started_at + post_elapsed)
+                .saturating_duration_since(trace.input_enqueued_at);
             self.performer_queue_age.record(performer_queue);
             self.performer_submit.record(performer_submit);
             self.end_to_end.record(end_to_end);
@@ -791,6 +863,12 @@ mod relative_mouse {
                 || self.button_commands > 0
                 || dropped > 0
             {
+                padjutsu_metrics::metric!(
+                    "mouse-input",
+                    "[mouse-input-metrics] sdl_to_enqueue_us({}) sdl_to_post_us({}) sdl_to_observed_cursor_us({}) cursor_unchanged={} post_failures={}",
+                    self.input.to_enqueue.summary(), self.input.to_post.summary(),
+                    self.input.to_progress.summary(), self.input.unchanged, self.post_failures,
+                );
                 padjutsu_metrics::metric!(
                     "mouse-delivery",
                     "[mouse-delivery-metrics] window_ms={} submitted={} posts={} coalesced={} generation_cancelled={} dropped={} button_commands={} queue_len={} mouse_event_post_us({}) mouse_event_post_over_4ms={} mouse_event_post_over_16ms={} mouse_event_post_over_50ms={} delivery_queue_age_us({}) performer_queue_age_us({}) performer_submit_us({}) end_to_end_us({}) traced_commands={} cursor_progress_observed_age_us({}) cursor_stall_observed_age_us({}) delivery_step_px(n={},avg={},max={}) display_edge_clamped={} stale_cursor_posts={} stale_cursor_sequence_max={} velocity_compensation_x1000(n={},avg={},max={}) velocity_compensation_limited={} mouse_button_post_us({})",
@@ -1005,12 +1083,23 @@ mod relative_mouse {
                 && virtual_hid.is_none(),
         );
         let mut pending = None;
-        while !stop.load(Ordering::Acquire) {
+        let mut previous_cursor = None;
+        let mut retry_after = Instant::now();
+        while !stop.load(Ordering::Acquire) || pending.is_some() || !rx.is_empty() {
             let message = match pending.take() {
                 Some(message) => message,
                 None => match rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(message) => message,
                     Err(RecvTimeoutError::Timeout) => {
+                        if let Some(mouse) = virtual_hid.as_mut() {
+                            if Instant::now() >= retry_after
+                                && mouse.retry_release().is_err()
+                            {
+                                metrics.post_failures += 1;
+                                retry_after =
+                                    Instant::now() + Duration::from_secs(1);
+                            }
+                        }
                         metrics.maybe_report(&submitted, &dropped, rx.len(), false);
                         continue;
                     }
@@ -1056,6 +1145,14 @@ mod relative_mouse {
                         })
                     };
                     let post_elapsed = started_at.elapsed();
+                    if let Some(trace) = command.trace {
+                        metrics.input.observe(previous_cursor.take(), trace);
+                    }
+                    if observation.is_err() {
+                        metrics.post_failures += 1;
+                        metrics.maybe_report(&submitted, &dropped, rx.len(), false);
+                        continue;
+                    }
                     let stalled_posts = observation
                         .as_ref()
                         .map_or(0, |observation| observation.stalled_posts);
@@ -1063,6 +1160,8 @@ mod relative_mouse {
                         metrics.record_delivery_step(observation);
                     }
                     if let Some(trace) = command.trace {
+                        previous_cursor =
+                            metrics.input.posted(trace, started_at + post_elapsed);
                         metrics.record_trace(
                             trace,
                             command.enqueued_at,
@@ -1086,10 +1185,11 @@ mod relative_mouse {
                             ButtonCommand::Release(button) => mouse.release(button),
                         };
                         if let Err(error) = result {
+                            metrics.post_failures += 1;
                             log::error!("[mouse-backend] virtual HID button report failed: {error:?}");
                         }
                     } else {
-                        let _ = super::with_pool(|| match command {
+                        let result = super::with_pool(|| match command {
                             ButtonCommand::Click(button, count) => {
                                 super::native_mouse::click(button, count)
                             }
@@ -1100,6 +1200,10 @@ mod relative_mouse {
                                 super::native_mouse::release(button)
                             }
                         });
+                        if let Err(error) = result {
+                            metrics.post_failures += 1;
+                            log::error!("[mouse-backend] Quartz button post failed: {error:?}");
+                        }
                     }
                     metrics.button_commands += 1;
                     metrics.button_commands_by_kind[kind_index] += 1;
@@ -1114,6 +1218,11 @@ mod relative_mouse {
             }
             metrics.maybe_report(&submitted, &dropped, rx.len(), false);
         }
+        if let Some(mouse) = virtual_hid.as_mut() {
+            if let Err(error) = mouse.retry_release() {
+                log::error!("[mouse-backend] final release failed: {error:?}");
+            }
+        }
         metrics.maybe_report(&submitted, &dropped, rx.len(), true);
     }
 
@@ -1127,23 +1236,35 @@ mod relative_mouse {
         dx: i32,
         dy: i32,
         trace: Option<MouseTrace>,
-    ) -> InputResult<MouseMoveObservation> {
-        let display_epoch = super::display_configuration::epoch();
-        let generation = delivery.current_generation();
-        let point = super::cg_source::with(|source| -> Result<_, ()> {
-            let point = CGEvent::new(source.clone())?.location();
-            Ok(point)
-        })
-        .map_err(|_| InputError::Simulate("failed to create mouse source"))?
-        .map_err(|_| InputError::Simulate("failed reading cursor position"))?;
+    ) -> Option<MouseMoveObservation> {
+        let generation = trace
+            .map_or_else(|| delivery.current_generation(), |trace| trace.generation);
+        let mut trace = trace;
+        let sample = trace.filter(|_| padjutsu_metrics::enabled()).and_then(|_| {
+            let at = Instant::now();
+            let point = super::cg_source::with(|source| {
+                CGEvent::new(source.clone()).map(|e| e.location())
+            })
+            .ok()?
+            .ok()?;
+            Some(CursorSample {
+                at,
+                position: (point.x.round() as i32, point.y.round() as i32),
+                display_epoch: super::display_configuration::epoch(),
+            })
+        });
+        if let Some(trace) = &mut trace {
+            trace.cursor_before = sample;
+        }
 
         // The worker applies this vector from the cursor position that is live
         // at delivery time. Coalescing therefore drops elapsed motion during a
         // WindowServer stall instead of replaying an absolute-position debt.
         delivery.submit(dx, dy, generation, trace);
-        Ok(MouseMoveObservation {
-            x: point.x.round() as i32,
-            y: point.y.round() as i32,
+        let sample = sample?;
+        Some(MouseMoveObservation {
+            x: sample.position.0,
+            y: sample.position.1,
             posted_dx: dx,
             posted_dy: dy,
             prediction_clamped: false,
@@ -1152,7 +1273,7 @@ mod relative_mouse {
             visual_warped: false,
             stalled_posts: 0,
             warp_duration: Duration::ZERO,
-            display_epoch,
+            display_epoch: sample.display_epoch,
         })
     }
 
@@ -1436,8 +1557,46 @@ mod relative_mouse {
         }
 
         #[test]
+        fn saturated_delivery_keeps_press_and_release_behind_motion() {
+            let (tx, rx) = unbounded();
+            let delivery = MouseEventDelivery {
+                tx,
+                stop: Arc::new(AtomicBool::new(false)),
+                generation: Arc::new(AtomicU64::new(0)),
+                submitted: Arc::new(AtomicU64::new(0)),
+                dropped: Arc::new(AtomicU64::new(0)),
+                join: None,
+            };
+            for _ in 0..=DELIVERY_QUEUE_CAPACITY {
+                delivery.submit(1, 0, 0, None);
+            }
+            delivery
+                .submit_button(ButtonCommand::Press(Button::Left))
+                .unwrap();
+            delivery
+                .submit_button(ButtonCommand::Release(Button::Left))
+                .unwrap();
+            assert_eq!(delivery.dropped.load(Ordering::Relaxed), 1);
+            let mut tail = rx.try_iter().skip(DELIVERY_QUEUE_CAPACITY);
+            assert!(matches!(
+                tail.next(),
+                Some(DeliveryMessage::Button(ButtonDeliveryCommand {
+                    command: ButtonCommand::Press(_),
+                    ..
+                }))
+            ));
+            assert!(matches!(
+                tail.next(),
+                Some(DeliveryMessage::Button(ButtonDeliveryCommand {
+                    command: ButtonCommand::Release(_),
+                    ..
+                }))
+            ));
+        }
+
+        #[test]
         fn delayed_delivery_collapses_to_latest_move_without_crossing_barrier() {
-            let (tx, rx) = bounded(8);
+            let (tx, rx) = unbounded();
             let now = Instant::now();
             let command = |dx, dy| MoveCommand {
                 dx,
@@ -1471,6 +1630,13 @@ mod relative_mouse {
         fn trace_metrics_preserve_every_stage_and_the_worst_sequence() {
             let now = Instant::now();
             let trace = MouseTrace {
+                generation: 1,
+                stick_changed_at: Some(now - Duration::from_millis(15)),
+                cursor_before: Some(CursorSample {
+                    at: now - Duration::from_millis(7),
+                    position: (10, 12),
+                    display_epoch: 1,
+                }),
                 first_sequence: 40,
                 last_sequence: 42,
                 command_count: 3,
@@ -1492,8 +1658,33 @@ mod relative_mouse {
             let worst = metrics.worst_trace.expect("a trace was recorded");
             assert_eq!((worst.first_sequence, worst.last_sequence), (40, 42));
             assert_eq!(worst.delivery_queue_us, 2_000);
-            assert!(worst.end_to_end_us >= 12_000);
+            assert_eq!(worst.end_to_end_us, 12_000);
             assert_eq!(worst.stalled_posts, 2);
+            let input = &mut metrics.input;
+            let pending = input.posted(trace, now);
+            assert_eq!(input.to_enqueue.max_us, 3_000);
+            assert_eq!(input.to_post.max_us, 15_000);
+            let mut next = MouseTrace {
+                stick_changed_at: None,
+                ..trace
+            };
+            next.cursor_before.as_mut().unwrap().position.0 += 1;
+            input.observe(pending, next);
+            assert_eq!(input.to_progress.samples, 0, "sample predates write");
+            next.cursor_before.as_mut().unwrap().at = now + Duration::from_millis(5);
+            let pending = input.posted(trace, now);
+            input.observe(
+                pending,
+                MouseTrace {
+                    generation: 2,
+                    ..next
+                },
+            );
+            assert_eq!(input.to_progress.samples, 0, "cancelled");
+            let pending = input.posted(trace, now);
+            input.observe(pending, next);
+            assert_eq!(input.to_progress.max_us, 20_000);
+            assert!(input.posted(next, now).is_none());
         }
     }
 }
@@ -1950,8 +2141,9 @@ impl Performer {
         y: i32,
         trace: Option<MouseTrace>,
     ) -> InputResult<Option<MouseMoveObservation>> {
-        with_pool(|| relative_mouse::post(&self.mouse_delivery, x, y, trace))
-            .map(Some)
+        Ok(with_pool(|| {
+            relative_mouse::post(&self.mouse_delivery, x, y, trace)
+        }))
     }
 
     /// Fallback for non-macOS systems.

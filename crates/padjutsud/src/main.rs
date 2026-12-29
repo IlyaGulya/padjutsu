@@ -399,7 +399,8 @@ fn sync_latest_controller_axes(
     manager: &ControllerManager,
 ) -> u64 {
     let mut corrections = 0_u64;
-    manager.for_each_axis_snapshot(|id, axes| {
+    manager.for_each_timed_axis_snapshot(|id, axes, changed| {
+        padjutsu.sync_stick_times(id, changed);
         corrections += u64::from(padjutsu.sync_axis_snapshot(id, axes));
     });
     if corrections > 0 {
@@ -720,6 +721,9 @@ fn run_event_loop(maybe_workspace_path: Option<PathBuf>) {
                     wake_state.need_reschedule = false;
                 }
             }
+            // Also covers an unexpected close of the controller channel.
+            action_runner.cancel_mouse_motion();
+            run_effects(&mut action_runner, padjutsu.release_all_buttons());
         })
         .expect("failed to spawn event loop thread");
 

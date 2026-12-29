@@ -45,70 +45,6 @@ fn trigger_scroll_boost(
 }
 
 impl StickProcessor {
-    fn emit_mouse_move_chunked(
-        sink: &mut impl FnMut(Effect),
-        dx: i32,
-        dy: i32,
-    ) -> MousePerfFrame {
-        const MAX_CHUNK_AXIS: i32 = 16;
-
-        let mut perf = MousePerfFrame::default();
-        let max_axis = dx.abs().max(dy.abs());
-        if max_axis <= MAX_CHUNK_AXIS {
-            sink(Effect::MouseMove { dx, dy });
-            perf.move_events = 1;
-            let chunk = ((dx * dx + dy * dy) as f64).sqrt();
-            perf.distance_total = chunk;
-            let chunk = chunk.round() as u64;
-            perf.chunk_max = chunk;
-            if chunk > 8 {
-                perf.chunk_over_8 = 1;
-            }
-            if chunk > 16 {
-                perf.chunk_over_16 = 1;
-            }
-            if chunk > 32 {
-                perf.chunk_over_32 = 1;
-            }
-            return perf;
-        }
-        let steps = ((max_axis + MAX_CHUNK_AXIS - 1) / MAX_CHUNK_AXIS).max(1);
-        let mut prev_x = 0;
-        let mut prev_y = 0;
-
-        for step in 1..=steps {
-            let target_x = (dx * step) / steps;
-            let target_y = (dy * step) / steps;
-            let chunk_x = target_x - prev_x;
-            let chunk_y = target_y - prev_y;
-            prev_x = target_x;
-            prev_y = target_y;
-            if chunk_x == 0 && chunk_y == 0 {
-                continue;
-            }
-            sink(Effect::MouseMove {
-                dx: chunk_x,
-                dy: chunk_y,
-            });
-            perf.move_events += 1;
-            let chunk = ((chunk_x * chunk_x + chunk_y * chunk_y) as f64).sqrt();
-            perf.distance_total += chunk;
-            let chunk = chunk.round() as u64;
-            perf.chunk_max = perf.chunk_max.max(chunk);
-            if chunk > 8 {
-                perf.chunk_over_8 += 1;
-            }
-            if chunk > 16 {
-                perf.chunk_over_16 += 1;
-            }
-            if chunk > 32 {
-                perf.chunk_over_32 += 1;
-            }
-        }
-
-        perf
-    }
-
     pub fn on_tick_with<F: FnMut(Effect)>(
         &mut self,
         bindings: Option<&CompiledStickRules>,
@@ -615,6 +551,7 @@ impl StickProcessor {
             // user released the stick, especially behind a blocked CGEventPost.
             side.mouse_filtered = (0.0, 0.0);
             side.mouse_accum = (0.0, 0.0);
+            side.pending_change = None;
             return;
         }
         // While input is active, let the filter track it freely. This keeps
@@ -645,13 +582,21 @@ impl StickProcessor {
                 let dx = accum.0.trunc() as i32;
                 let dy = accum.1.trunc() as i32;
                 if dx != 0 || dy != 0 {
-                    let chunk_perf = Self::emit_mouse_move_chunked(sink, dx, dy);
-                    perf.move_events += chunk_perf.move_events;
-                    perf.distance_total += chunk_perf.distance_total;
-                    perf.chunk_max = perf.chunk_max.max(chunk_perf.chunk_max);
-                    perf.chunk_over_8 += chunk_perf.chunk_over_8;
-                    perf.chunk_over_16 += chunk_perf.chunk_over_16;
-                    perf.chunk_over_32 += chunk_perf.chunk_over_32;
+                    // Keep one vector per tick. Only the HID encoder needs to
+                    // split a vector to fit a physical report.
+                    sink(Effect::MouseMove {
+                        dx,
+                        dy,
+                        stick_changed_at: side.pending_change.take(),
+                    });
+                    let distance = f64::from(dx).hypot(f64::from(dy));
+                    let chunk = distance.round() as u64;
+                    perf.move_events += 1;
+                    perf.distance_total += distance;
+                    perf.chunk_max = perf.chunk_max.max(chunk);
+                    perf.chunk_over_8 += u64::from(chunk > 8);
+                    perf.chunk_over_16 += u64::from(chunk > 16);
+                    perf.chunk_over_32 += u64::from(chunk > 32);
                     accum.0 -= dx as f32;
                     accum.1 -= dy as f32;
                 }
@@ -1320,6 +1265,49 @@ mod tests {
         let dt_s = processor.tick_dt_s(now, 0.008);
 
         assert!((dt_s - 0.008).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn full_speed_tick_emits_one_vector_even_above_sixteen_pixels() {
+        let params = MouseParams {
+            deadzone: 0.15,
+            outer_deadzone: 0.05,
+            max_speed_px_s: 2800.0,
+            gamma: 2.0,
+            precision_multiplier: 0.25,
+            precision_button: None,
+            invert_x: false,
+            invert_y: false,
+            runtime: MouseRuntimeParams {
+                tick_ms: 8,
+                smoothing_window_ms: 12,
+            },
+        };
+        let changed = std::time::Instant::now();
+        let mut side = SideRepeatState {
+            pending_change: Some(changed),
+            mouse_filtered: (1.0, 0.0),
+            ..Default::default()
+        };
+        let mut perf = MousePerfFrame::default();
+        let mut effects = Vec::new();
+        StickProcessor::tick_mouse_side(
+            0.008,
+            &params,
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            &StickSide::Left,
+            &mut side,
+            false,
+            &mut |effect| effects.push(effect),
+            &mut perf,
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::MouseMove { dx: 22, dy: 0, stick_changed_at: Some(t) }] if *t == changed
+        ));
+        assert_eq!(side.pending_change, None);
+        assert_eq!(perf.move_events, 1);
+        assert_eq!(perf.chunk_over_16, 1);
     }
 
     #[test]

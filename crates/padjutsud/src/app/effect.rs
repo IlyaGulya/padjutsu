@@ -26,6 +26,7 @@ pub enum Effect {
     MouseMove {
         dx: i32,
         dy: i32,
+        stick_changed_at: Option<std::time::Instant>,
     },
     Scroll {
         h: f64,

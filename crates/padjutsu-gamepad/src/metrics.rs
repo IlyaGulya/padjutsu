@@ -129,6 +129,7 @@ pub struct Metrics {
     axis_delta: [Histogram; 6],
     broadcast_cost: Histogram,
     loop_gap: Histogram,
+    disconnected_polls: u64,
     last_loop_tick: Option<Instant>,
     subscriber_drops: u64,
     button_events: u64,
@@ -148,6 +149,7 @@ impl Default for Metrics {
             axis_delta: Default::default(),
             broadcast_cost: Histogram::default(),
             loop_gap: Histogram::default(),
+            disconnected_polls: 0,
             last_loop_tick: None,
             subscriber_drops: 0,
             button_events: 0,
@@ -233,11 +235,17 @@ impl Metrics {
         }
     }
 
-    pub fn record_loop_tick(&mut self, now: Instant) {
+    pub fn record_loop_tick(&mut self, now: Instant, disconnected: bool) {
         if !is_enabled() {
             return;
         }
-        if let Some(previous) = self.last_loop_tick {
+        self.observe_loop(now, disconnected);
+    }
+
+    fn observe_loop(&mut self, now: Instant, disconnected: bool) {
+        if disconnected {
+            self.disconnected_polls += 1;
+        } else if let Some(previous) = self.last_loop_tick {
             self.loop_gap
                 .observe_all(now.saturating_duration_since(previous));
         }
@@ -258,7 +266,7 @@ impl Metrics {
     fn report(&mut self, now: Instant) {
         padjutsu_metrics::metric!(
             "gamepad",
-            "[padjutsu-metrics] interval={}s axis_events={} button_events={} raw_button_down_events={} raw_button_up_events={} suppressed_duplicate_button_down={} suppressed_duplicate_button_up={} subscriber_drops={}",
+            "[padjutsu-metrics] interval={}s axis_events={} button_events={} raw_button_down_events={} raw_button_up_events={} suppressed_duplicate_button_down={} suppressed_duplicate_button_up={} subscriber_drops={} disconnected_polls={}",
             self.report_interval.as_secs(),
             self.axis_events,
             self.button_events,
@@ -267,6 +275,7 @@ impl Metrics {
             self.suppressed_duplicate_button_down,
             self.suppressed_duplicate_button_up,
             self.subscriber_drops,
+            self.disconnected_polls,
         );
         for i in 0..6 {
             let h = &self.axis_delta[i];
@@ -317,6 +326,7 @@ impl Metrics {
         }
         self.broadcast_cost.reset();
         self.loop_gap.reset();
+        self.disconnected_polls = 0;
         self.button_events = 0;
         self.raw_button_down_events = 0;
         self.raw_button_up_events = 0;
@@ -335,6 +345,18 @@ fn metrics_report_interval() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_excludes_idle_sleep_but_keeps_first_active_interval() {
+        let mut metrics = Metrics::default();
+        let t = Instant::now();
+        metrics.observe_loop(t, false);
+        metrics.observe_loop(t + Duration::from_millis(32), true);
+        metrics.observe_loop(t + Duration::from_millis(33), false);
+        assert_eq!(metrics.disconnected_polls, 1);
+        assert_eq!(metrics.loop_gap.n, 1);
+        assert_eq!(metrics.loop_gap.max_us, 1_000);
+    }
 
     #[test]
     fn loop_histogram_keeps_long_scheduler_stalls() {

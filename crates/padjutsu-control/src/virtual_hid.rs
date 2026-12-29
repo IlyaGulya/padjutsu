@@ -70,6 +70,7 @@ pub(crate) enum VirtualHidError<E> {
 pub(crate) struct VirtualHidMouse<S> {
     sink: S,
     buttons: u8,
+    release_pending: bool,
 }
 
 impl<S> VirtualHidMouse<S>
@@ -77,7 +78,11 @@ where
     S: HidReportSink,
 {
     pub(crate) fn new(sink: S) -> Self {
-        Self { sink, buttons: 0 }
+        Self {
+            sink,
+            buttons: 0,
+            release_pending: false,
+        }
     }
 
     pub(crate) fn move_by(
@@ -104,6 +109,7 @@ where
         button: Button,
     ) -> Result<(), VirtualHidError<S::Error>> {
         let bit = button_bit(button)?;
+        self.retry_release()?;
         let buttons = self.buttons | bit;
         if buttons == self.buttons {
             return Ok(());
@@ -126,23 +132,35 @@ where
         let bit = button_bit(button)?;
         let buttons = self.buttons & !bit;
         if buttons == self.buttons {
+            return self.retry_release();
+        }
+        // Future reports must never resurrect a released button, even when
+        // the bridge is temporarily unreachable. Retry even if motion stops.
+        self.buttons = buttons;
+        self.release_pending = true;
+        self.retry_release()
+    }
+
+    pub(crate) fn retry_release(&mut self) -> Result<(), VirtualHidError<S::Error>> {
+        if !self.release_pending {
             return Ok(());
         }
         self.send(MouseReport {
-            buttons,
+            buttons: self.buttons,
             dx: 0,
             dy: 0,
             wheel: 0,
             pan: 0,
-        })?;
-        self.buttons = buttons;
-        Ok(())
+        })
     }
 
     pub(crate) fn click(
         &mut self,
         button: Button,
     ) -> Result<(), VirtualHidError<S::Error>> {
+        if self.buttons & button_bit(button)? != 0 {
+            return Ok(());
+        }
         self.press(button)?;
         self.release(button)
     }
@@ -173,7 +191,9 @@ where
     ) -> Result<(), VirtualHidError<S::Error>> {
         self.sink
             .send_report(report)
-            .map_err(VirtualHidError::Transport)
+            .map_err(VirtualHidError::Transport)?;
+        self.release_pending = false;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -551,6 +571,9 @@ mod bridge {
         }
 
         fn reconnect(&mut self) -> Result<(), BridgeHidError> {
+            // The bridge serves one client at a time. End the old session
+            // before waiting for the replacement handshake after a timeout.
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
             let replacement = Self::connect(&self.socket_path)?;
             self.stream = replacement.stream;
             Ok(())
@@ -790,6 +813,27 @@ mod tests {
             Err(VirtualHidError::UnsupportedButton(Button::ScrollUp))
         );
         assert!(mouse.into_sink().reports.is_empty());
+    }
+
+    #[test]
+    fn failed_release_is_retried_without_motion_and_never_replays_a_drag() {
+        for idle in [true, false] {
+            let mut mouse = VirtualHidMouse::new(RecordingSink::default());
+            mouse.press(Button::Left).unwrap();
+            mouse.click(Button::Left).unwrap();
+            mouse.sink.fail_at = Some(1);
+            assert!(mouse.release(Button::Left).is_err());
+            mouse.sink.fail_at = None;
+            if !idle {
+                mouse.move_by(1, 0).unwrap();
+            }
+            mouse.retry_release().unwrap();
+            mouse.retry_release().unwrap();
+            assert_eq!(
+                mouse.into_sink().reports,
+                vec![report(1, 0, 0, 0, 0), report(0, i8::from(!idle), 0, 0, 0)]
+            );
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! Runs `Performer` operations on a dedicated real-time thread, decoupling the
 //! event loop from system input latency. macOS mouse movement has one further
-//! bounded delivery worker so a blocked `CGEventPost` cannot stall planning,
+//! delivery worker so a blocked `CGEventPost` cannot stall planning,
 //! cancellation, key actions, or scrolling.
 //!
 //! The worker also coalesces consecutive `MouseMove` and `Scroll` commands.
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
+use crossbeam_channel::{unbounded, Receiver, Sender, TrySendError};
 use enigo::Button;
 
 use crate::performer::{MouseMoveObservation, MouseTrace, Performer};
@@ -48,6 +48,7 @@ pub enum PerformerCmd {
 }
 
 const COMMAND_KIND_COUNT: usize = 13;
+const COMMAND_QUEUE_LIMIT: usize = 1024;
 
 #[derive(Debug, Clone, Copy)]
 enum CommandKind {
@@ -107,6 +108,18 @@ impl CommandKind {
 }
 
 impl PerformerCmd {
+    fn changes_held_state(&self) -> bool {
+        match self {
+            Self::KeyPress(_)
+            | Self::KeyRelease(_)
+            | Self::MousePress(_)
+            | Self::MouseRelease(_) => true,
+            #[cfg(target_os = "macos")]
+            Self::RawModifierPress(_) | Self::RawModifierRelease(_) => true,
+            _ => false,
+        }
+    }
+
     fn kind(&self) -> CommandKind {
         match self {
             Self::KeyTap(_) => CommandKind::KeyTap,
@@ -142,7 +155,7 @@ impl PerformerWorker {
     /// Spawn a worker thread that owns the given `Performer`.
     /// The worker thread sets itself to macOS realtime priority on macOS.
     pub fn spawn(mut performer: Performer) -> Self {
-        let (tx, rx) = bounded::<QueuedCmd>(1024);
+        let (tx, rx) = unbounded::<QueuedCmd>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_w = stop.clone();
         let dropped = Arc::new(AtomicU64::new(0));
@@ -168,16 +181,36 @@ impl PerformerWorker {
         }
     }
 
-    /// Send a command to the worker. Non-blocking. If the queue is full
-    /// (worker backed up), the command is dropped and `Err` is returned.
-    /// For movement-style commands the caller should not retry — the next
-    /// tick will produce a fresh state.
+    /// Keep a single FIFO so releases cannot overtake presses. Only physical
+    /// hold transitions can exceed the limit, never motion or auto-repeat.
     pub fn try_send(
         &self,
         cmd: PerformerCmd,
     ) -> Result<(), TrySendError<PerformerCmd>> {
+        self.enqueue(cmd, None)
+    }
+
+    pub fn try_send_move(
+        &self,
+        dx: i32,
+        dy: i32,
+        stick_changed_at: Option<Instant>,
+    ) -> Result<(), TrySendError<PerformerCmd>> {
+        self.enqueue(PerformerCmd::MouseMove { dx, dy }, stick_changed_at)
+    }
+
+    fn enqueue(
+        &self,
+        cmd: PerformerCmd,
+        stick_changed_at: Option<Instant>,
+    ) -> Result<(), TrySendError<PerformerCmd>> {
+        if !cmd.changes_held_state() && self.tx.len() >= COMMAND_QUEUE_LIMIT {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return Err(TrySendError::Full(cmd));
+        }
         let queued = QueuedCmd {
             cmd,
+            stick_changed_at,
             enqueued_at: Instant::now(),
             mouse_generation: self.mouse_generation.load(Ordering::Acquire),
             sequence: self.next_sequence.fetch_add(1, Ordering::Relaxed),
@@ -207,6 +240,7 @@ impl Drop for PerformerWorker {
         // Send a no-op-ish wake to unblock recv if needed.
         let _ = self.tx.try_send(QueuedCmd {
             cmd: PerformerCmd::MouseMove { dx: 0, dy: 0 },
+            stick_changed_at: None,
             enqueued_at: Instant::now(),
             mouse_generation: self.mouse_generation.load(Ordering::Acquire),
             sequence: self.next_sequence.fetch_add(1, Ordering::Relaxed),
@@ -220,6 +254,7 @@ impl Drop for PerformerWorker {
 #[derive(Debug)]
 struct QueuedCmd {
     cmd: PerformerCmd,
+    stick_changed_at: Option<Instant>,
     enqueued_at: Instant,
     mouse_generation: u64,
     sequence: u64,
@@ -257,7 +292,8 @@ fn run(
     mouse_generation: Arc<AtomicU64>,
 ) {
     let mut metrics = WorkerMetrics::new(metrics_enabled(), dropped);
-    while !stop.load(Ordering::Acquire) {
+    let mut batch: Vec<QueuedCmd> = Vec::with_capacity(16);
+    while !stop.load(Ordering::Acquire) || !rx.is_empty() {
         // Block for at least one command.
         let first = match rx.recv() {
             Ok(c) => c,
@@ -266,16 +302,54 @@ fn run(
 
         // Drain everything currently queued so we can coalesce homogeneous
         // streams (mouse moves + scrolls) and execute the rest in order.
-        let mut batch: Vec<QueuedCmd> = Vec::with_capacity(16);
+        batch.clear();
         batch.push(first);
-        while let Ok(c) = rx.try_recv() {
-            batch.push(c);
-        }
+        batch.extend(rx.try_iter().take(COMMAND_QUEUE_LIMIT - 1));
 
         metrics.record_batch(&batch);
         execute_batch(performer, &batch, &mouse_generation, &mut metrics);
         metrics.maybe_report(rx.len());
     }
+}
+
+// Never merge across a button, scroll, or other ordering barrier. Keep the
+// original generation all the way to delivery, even if a neutral event races us.
+fn mouse_segment(
+    batch: &[QueuedCmd],
+    generation: u64,
+) -> (usize, i32, i32, Option<MouseTrace>) {
+    let mut count = 0;
+    let mut dx = 0i32;
+    let mut dy = 0i32;
+    let mut trace: Option<MouseTrace> = None;
+    for item in batch {
+        let PerformerCmd::MouseMove { dx: x, dy: y } = item.cmd else {
+            break;
+        };
+        count += 1;
+        if item.mouse_generation != generation {
+            continue;
+        }
+        dx = dx.saturating_add(x);
+        dy = dy.saturating_add(y);
+        let current = trace.get_or_insert_with(|| MouseTrace {
+            generation,
+            stick_changed_at: None,
+            cursor_before: None,
+            first_sequence: item.sequence,
+            last_sequence: item.sequence,
+            command_count: 0,
+            input_enqueued_at: item.enqueued_at,
+            performer_started_at: Instant::now(),
+        });
+        current.command_count += 1;
+        if let Some(t) = item.stick_changed_at {
+            current.stick_changed_at =
+                Some(current.stick_changed_at.map_or(t, |first| first.min(t)));
+        }
+        current.last_sequence = item.sequence;
+    }
+    (count, dx, dy, trace)
 }
 
 /// Execute a batch of commands, coalescing consecutive movement/scroll
@@ -291,57 +365,20 @@ fn execute_batch(
         match &batch[i].cmd {
             PerformerCmd::MouseMove { .. } => {
                 // Coalesce all subsequent MouseMove commands into a single delta.
-                let segment_start = i;
                 let current_generation = mouse_generation.load(Ordering::Acquire);
-                let mut sum_dx: i32 = 0;
-                let mut sum_dy: i32 = 0;
-                let mut valid_commands = 0_usize;
-                let mut first_sequence = 0;
-                let mut last_sequence = 0;
-                let mut first_enqueued_at = None;
-                while i < batch.len() {
-                    if let PerformerCmd::MouseMove { dx, dy } = batch[i].cmd {
-                        if batch[i].mouse_generation == current_generation {
-                            if valid_commands == 0 {
-                                first_sequence = batch[i].sequence;
-                                first_enqueued_at = Some(batch[i].enqueued_at);
-                            }
-                            last_sequence = batch[i].sequence;
-                            sum_dx = sum_dx.saturating_add(dx);
-                            sum_dy = sum_dy.saturating_add(dy);
-                            valid_commands += 1;
-                        }
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let segment_commands = i - segment_start;
-                metrics.record_cancelled_mouse_commands(
-                    segment_commands.saturating_sub(valid_commands),
-                );
-                if mouse_generation.load(Ordering::Acquire) != current_generation {
-                    metrics.record_cancelled_mouse_commands(valid_commands);
-                    valid_commands = 0;
-                }
-                let original_dx = sum_dx;
-                let original_dy = sum_dy;
-                (sum_dx, sum_dy) = clamp_mouse_catch_up(sum_dx, sum_dy);
-                metrics.record_clamped_mouse_post(
-                    sum_dx != original_dx || sum_dy != original_dy,
-                );
-                if valid_commands > 0 && (sum_dx != 0 || sum_dy != 0) {
+                let (count, dx, dy, trace) =
+                    mouse_segment(&batch[i..], current_generation);
+                i += count;
+                let Some(trace) = trace else {
+                    metrics.record_cancelled_mouse_commands(count);
+                    continue;
+                };
+                metrics.record_cancelled_mouse_commands(count - trace.command_count);
+                metrics.record_coalesced(trace.command_count - 1);
+                let (sum_dx, sum_dy) = clamp_mouse_catch_up(dx, dy);
+                metrics.record_clamped_mouse_post((dx, dy) != (sum_dx, sum_dy));
+                if sum_dx != 0 || sum_dy != 0 {
                     let started_at = metrics.start_execution();
-                    let performer_started_at =
-                        started_at.unwrap_or_else(Instant::now);
-                    let trace = MouseTrace {
-                        first_sequence,
-                        last_sequence,
-                        command_count: valid_commands,
-                        input_enqueued_at: first_enqueued_at
-                            .unwrap_or(batch[segment_start].enqueued_at),
-                        performer_started_at,
-                    };
                     let observation = performer
                         .mouse_move_observed(sum_dx, sum_dy, Some(trace))
                         .ok()
@@ -353,14 +390,12 @@ fn execute_batch(
                     metrics.record_mouse(
                         sum_dx,
                         sum_dy,
-                        valid_commands,
-                        first_enqueued_at
-                            .unwrap_or(batch[segment_start].enqueued_at),
+                        trace.command_count,
+                        trace.input_enqueued_at,
                         started_at,
                         observation,
                     );
                 }
-                metrics.record_coalesced(segment_commands.saturating_sub(1));
             }
             PerformerCmd::ScrollX(_) => {
                 let segment_start = i;
@@ -445,7 +480,9 @@ fn execute_batch(
             other => {
                 let started_at = metrics.start_execution();
                 let kind = other.kind();
-                execute_one(performer, other);
+                if let Err(error) = execute_one(performer, other) {
+                    log::error!("[performer] {kind:?} failed: {error}");
+                }
                 let elapsed =
                     metrics.record_execution(ExecutionKind::Other, started_at);
                 metrics.record_command_execution(kind, elapsed);
@@ -455,54 +492,31 @@ fn execute_batch(
     }
 }
 
-fn execute_one(performer: &mut Performer, cmd: &PerformerCmd) {
+fn execute_one(performer: &mut Performer, cmd: &PerformerCmd) -> Result<(), String> {
     match cmd {
-        PerformerCmd::KeyTap(k) => {
-            let _ = performer.perform(k);
-        }
-        PerformerCmd::KeyPress(k) => {
-            let _ = performer.press(k);
-        }
-        PerformerCmd::KeyRelease(k) => {
-            let _ = performer.release(k);
-        }
-        PerformerCmd::MouseMove { dx, dy } => {
-            let _ = performer.mouse_move(*dx, *dy);
-        }
-        PerformerCmd::ScrollX(v) => {
-            let _ = performer.scroll_x(*v);
-        }
-        PerformerCmd::ScrollY(v) => {
-            let _ = performer.scroll_y(*v);
-        }
-        PerformerCmd::TrackpadScroll {
-            horizontal,
-            vertical,
-            zoom,
-        } => {
-            let _ = performer.trackpad_scroll(*horizontal, *vertical, *zoom);
-        }
-        PerformerCmd::MouseClick(b) => {
-            let _ = performer.mouse_click(*b);
-        }
-        PerformerCmd::MouseDoubleClick(b) => {
-            let _ = performer.mouse_double_click(*b);
-        }
-        PerformerCmd::MousePress(b) => {
-            let _ = performer.mouse_press(*b);
-        }
-        PerformerCmd::MouseRelease(b) => {
-            let _ = performer.mouse_release(*b);
-        }
+        PerformerCmd::KeyTap(k) => performer.perform(k),
+        PerformerCmd::KeyPress(k) => performer.press(k),
+        PerformerCmd::KeyRelease(k) => performer.release(k),
+        PerformerCmd::MouseClick(b) => performer.mouse_click(*b),
+        PerformerCmd::MouseDoubleClick(b) => performer.mouse_double_click(*b),
+        PerformerCmd::MousePress(b) => performer.mouse_press(*b),
+        PerformerCmd::MouseRelease(b) => performer.mouse_release(*b),
         #[cfg(target_os = "macos")]
         PerformerCmd::RawModifierPress(kc) => {
-            let _ = performer.raw_modifier_press(*kc);
+            return performer.raw_modifier_press(*kc)
         }
         #[cfg(target_os = "macos")]
         PerformerCmd::RawModifierRelease(kc) => {
-            let _ = performer.raw_modifier_release(*kc);
+            return performer.raw_modifier_release(*kc)
+        }
+        PerformerCmd::MouseMove { .. }
+        | PerformerCmd::ScrollX(_)
+        | PerformerCmd::ScrollY(_)
+        | PerformerCmd::TrackpadScroll { .. } => {
+            unreachable!("handled by execute_batch")
         }
     }
+    .map_err(|error| error.to_string())
 }
 
 const LATENCY_BUCKETS_US: [u64; 12] = [
@@ -1121,9 +1135,8 @@ pub(crate) fn set_realtime_priority_4ms(name: &str) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn cancelling_mouse_motion_invalidates_already_queued_commands() {
-        let (tx, rx) = bounded(4);
+    fn queue() -> (PerformerWorker, Receiver<QueuedCmd>) {
+        let (tx, rx) = unbounded();
         let worker = PerformerWorker {
             tx,
             stop: Arc::new(AtomicBool::new(false)),
@@ -1132,17 +1145,69 @@ mod tests {
             next_sequence: AtomicU64::new(1),
             join: None,
         };
+        (worker, rx)
+    }
 
+    #[test]
+    fn saturated_worker_keeps_press_release_order() {
+        let (worker, rx) = queue();
+        for _ in 0..COMMAND_QUEUE_LIMIT {
+            worker
+                .try_send(PerformerCmd::MouseMove { dx: 2, dy: 0 })
+                .unwrap();
+        }
+        assert!(matches!(
+            worker.try_send(PerformerCmd::ScrollX(1.0)),
+            Err(TrySendError::Full(_))
+        ));
+        let key = KeyCombo::from_key(crate::Key::Unicode('a'));
         worker
-            .try_send(PerformerCmd::MouseMove { dx: 10, dy: 0 })
+            .try_send(PerformerCmd::KeyPress(key.clone()))
+            .unwrap();
+        worker
+            .try_send(PerformerCmd::MousePress(Button::Left))
+            .unwrap();
+        worker.try_send(PerformerCmd::KeyRelease(key)).unwrap();
+        worker
+            .try_send(PerformerCmd::MouseRelease(Button::Left))
+            .unwrap();
+        let tail: Vec<_> = rx
+            .try_iter()
+            .skip(COMMAND_QUEUE_LIMIT)
+            .map(|item| item.cmd)
+            .collect();
+        assert!(matches!(
+            tail.as_slice(),
+            [
+                PerformerCmd::KeyPress(_),
+                PerformerCmd::MousePress(_),
+                PerformerCmd::KeyRelease(_),
+                PerformerCmd::MouseRelease(_)
+            ]
+        ));
+        assert_eq!(worker.dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cancelling_mouse_motion_invalidates_already_queued_commands() {
+        let (worker, rx) = queue();
+        let t = Instant::now();
+        worker
+            .try_send_move(10, 0, Some(t - Duration::from_millis(10)))
             .unwrap();
         worker.cancel_mouse_motion();
-        worker
-            .try_send(PerformerCmd::MouseMove { dx: 2, dy: 0 })
-            .unwrap();
+        worker.try_send_move(2, 0, Some(t)).unwrap();
 
-        assert_eq!(rx.recv().unwrap().mouse_generation, 0);
-        assert_eq!(rx.recv().unwrap().mouse_generation, 1);
+        let batch: Vec<_> = rx.try_iter().collect();
+        let (count, dx, dy, trace) = mouse_segment(&batch, 1);
+        assert_eq!((count, dx, dy), (2, 2, 0));
+        let trace = trace.unwrap();
+        assert_eq!(trace.stick_changed_at, Some(t));
+        assert_eq!(
+            (trace.generation, trace.first_sequence, trace.command_count),
+            (1, 2, 1)
+        );
+        assert!(mouse_segment(&batch, 2).3.is_none());
     }
 
     #[test]
@@ -1159,18 +1224,14 @@ mod tests {
             PerformerCmd::MouseMove { dx: 3, dy: 2 },
             PerformerCmd::MouseMove { dx: -1, dy: -1 },
         ];
-        // We can't directly test execute_batch without a Performer, but we can
-        // verify the coalescing logic by extracting it.
-        let mut sum_dx: i32 = 0;
-        let mut sum_dy: i32 = 0;
-        for c in &cmds {
-            if let PerformerCmd::MouseMove { dx, dy } = c {
-                sum_dx += dx;
-                sum_dy += dy;
-            }
+        let (worker, rx) = queue();
+        for cmd in cmds {
+            worker.try_send(cmd).unwrap();
         }
-        assert_eq!(sum_dx, 7);
-        assert_eq!(sum_dy, 1);
+        let batch: Vec<_> = rx.try_iter().collect();
+        let (count, dx, dy, trace) = mouse_segment(&batch, 0);
+        assert_eq!((count, dx, dy), (3, 7, 1));
+        assert_eq!(trace.unwrap().last_sequence, 3);
     }
 
     #[test]
@@ -1186,14 +1247,14 @@ mod tests {
             PerformerCmd::MouseClick(Button::Left),
             PerformerCmd::MouseMove { dx: 3, dy: 0 },
         ];
-        // Manually trace: first batch should coalesce only first MouseMove,
-        // then click, then second MouseMove. We assert there are 3 distinct
-        // operations conceptually. Real verification is in integration.
-        let movement_segments: Vec<_> = cmds
-            .windows(1)
-            .map(|w| matches!(w[0], PerformerCmd::MouseMove { .. }))
-            .collect();
-        assert_eq!(movement_segments, vec![true, false, true]);
+        let (worker, rx) = queue();
+        for cmd in cmds {
+            worker.try_send(cmd).unwrap();
+        }
+        let batch: Vec<_> = rx.try_iter().collect();
+        let (count, dx, _, _) = mouse_segment(&batch, 0);
+        assert_eq!((count, dx), (1, 5));
+        assert_eq!(mouse_segment(&batch[count + 1..], 0).1, 3);
     }
 
     #[test]

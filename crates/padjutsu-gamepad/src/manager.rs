@@ -1,9 +1,9 @@
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ahash::AHashMap;
-use crossbeam_channel::{bounded, unbounded, Sender};
+use crossbeam_channel::{unbounded, Sender};
 
 use crate::command::Command;
 use crate::Result;
@@ -16,9 +16,26 @@ use crate::types::{AxisSnapshot, ButtonSnapshot, ControllerId, ControllerInfo};
 pub(crate) struct Inner {
     pub subscribers: Mutex<Vec<Sender<ControllerEvent>>>,
     pub controllers_info: RwLock<AHashMap<ControllerId, ControllerInfo>>,
-    pub controller_axes: RwLock<AHashMap<ControllerId, AxisSnapshot>>,
+    pub controller_axes: RwLock<AHashMap<ControllerId, TimedAxes>>,
     pub controller_buttons: RwLock<AHashMap<ControllerId, ButtonSnapshot>>,
     pub cmd_tx: Sender<Command>,
+}
+
+#[derive(Default)]
+pub(crate) struct TimedAxes {
+    pub values: AxisSnapshot,
+    pub changed: [Option<Instant>; 2],
+}
+
+impl TimedAxes {
+    pub fn update(&mut self, index: usize, value: f32, now: Instant) {
+        // LX/LY and RX/RY have independent clocks. Re-reading the same state
+        // or squeezing a trigger must not make a held stick look like new input.
+        if index < 4 && self.values[index] != value {
+            self.changed[index / 2] = Some(now);
+        }
+        self.values[index] = value;
+    }
 }
 
 /// Manager responsible for discovering controllers and emitting events.
@@ -67,12 +84,10 @@ impl ControllerManager {
 
     /// Subscribes to controller events. Dropped subscribers are cleaned automatically.
     ///
-    /// Channel is bounded to 4096 events. If the consumer falls behind, the
-    /// broadcaster will drop new events rather than buffer unbounded memory.
-    /// This is intentional: for real-time input, dropping the latest is
-    /// preferable to growing the queue indefinitely.
+    /// Axis traffic is limited; button and lifecycle transitions stay in the
+    /// same FIFO even under pressure. Subscribers must drain or drop it.
     pub fn subscribe(&self) -> EventReceiver {
-        let (tx, rx) = bounded(4096);
+        let (tx, rx) = unbounded();
         if let Ok(mut subs) = self.inner.subscribers.lock() {
             subs.push(tx);
         }
@@ -92,7 +107,7 @@ impl ControllerManager {
     /// can skip historical motion and recover from a dropped neutral event.
     pub fn axis_snapshots(&self) -> Vec<(ControllerId, AxisSnapshot)> {
         if let Ok(map) = self.inner.controller_axes.read() {
-            return map.iter().map(|(id, axes)| (*id, *axes)).collect();
+            return map.iter().map(|(id, axes)| (*id, axes.values)).collect();
         }
         Vec::new()
     }
@@ -102,9 +117,17 @@ impl ControllerManager {
         &self,
         mut visitor: impl FnMut(ControllerId, AxisSnapshot),
     ) {
+        self.for_each_timed_axis_snapshot(|id, axes, _| visitor(id, axes));
+    }
+
+    /// Includes the last change observed by SDL for the left and right sticks.
+    pub fn for_each_timed_axis_snapshot(
+        &self,
+        mut visitor: impl FnMut(ControllerId, AxisSnapshot, [Option<Instant>; 2]),
+    ) {
         if let Ok(map) = self.inner.controller_axes.read() {
             for (id, axes) in map.iter() {
-                visitor(*id, *axes);
+                visitor(*id, axes.values, axes.changed);
             }
         }
     }

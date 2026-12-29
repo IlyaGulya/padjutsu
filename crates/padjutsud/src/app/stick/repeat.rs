@@ -140,6 +140,8 @@ pub(super) struct ControllerRepeatState {
 
 #[derive(Default)]
 pub(super) struct SideRepeatState {
+    pub(super) latest_change: Option<std::time::Instant>,
+    pub(super) pending_change: Option<std::time::Instant>,
     pub(super) mouse_filtered: (f32, f32),
     pub(super) mouse_accum: (f32, f32),
     pub(super) scroll_filtered: (f32, f32),
@@ -210,6 +212,20 @@ impl StickProcessor {
             (ProfileAxis::X, true) => 1,
             (ProfileAxis::Y, false) => 2,
             (ProfileAxis::Y, true) => 3,
+        }
+    }
+
+    pub fn sync_stick_times(
+        &mut self,
+        id: ControllerId,
+        changed: [Option<std::time::Instant>; 2],
+    ) {
+        let controller = self.controllers.entry(id).or_default();
+        for (side, timestamp) in controller.sides.iter_mut().zip(changed) {
+            if side.latest_change != timestamp {
+                side.latest_change = timestamp;
+                side.pending_change = timestamp;
+            }
         }
     }
 

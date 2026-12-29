@@ -35,7 +35,7 @@ pub fn reduce_controller_event(
         }
         ControllerEvent::Disconnected(id) => {
             padjutsu.remove_controller(id);
-            padjutsu.on_controller_disconnected(id);
+            step.transition.effects = padjutsu.on_controller_disconnected(id);
             print_debug!("controller state transition: id={id} -> Disconnected");
             step.transition
                 .controller_updates

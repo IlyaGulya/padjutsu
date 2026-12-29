@@ -99,7 +99,9 @@ pub fn reduce_event(
             );
         }
         DomainEvent::System(SystemEvent::ShutdownRequested) => {
-            return transition_to_shutting_down(DomainStep::break_());
+            let mut shutdown = transition_to_shutting_down(DomainStep::break_());
+            shutdown.transition.effects = padjutsu.release_all_buttons();
+            return shutdown;
         }
     }
 
@@ -521,6 +523,38 @@ mod tests {
             release_step.transition.controller_updates[0].next_state,
             Some(state) if state.mode() == ControllerMode::ConnectedIdle
         ));
+    }
+
+    #[test]
+    fn held_key_is_released_once_on_each_lifecycle_exit() {
+        let manager = ControllerManager::new().expect("manager init");
+        let runtime = RuntimeState::new(RuntimeMode::Active);
+        let wake = WakeState::new(std::time::Instant::now());
+        for exit in [
+            DomainEvent::Controller(ControllerEvent::Disconnected(21)),
+            DomainEvent::Profile(ProfileEvent::Removed),
+            DomainEvent::System(SystemEvent::ShutdownRequested),
+        ] {
+            let mut app = Padjutsu::new();
+            app.set_workspace(profile_with_hold_button_rule());
+            app.add_controller(controller_info(21));
+            let down = reduce_event(
+                DomainEvent::Controller(ControllerEvent::ButtonPressed {
+                    id: 21,
+                    button: Button::A,
+                }),
+                &mut app,
+                &manager,
+                &runtime,
+                &wake,
+            );
+            let up = reduce_event(exit, &mut app, &manager, &runtime, &wake);
+            assert!(matches!(
+                (down.transition.effects.as_slice(), up.transition.effects.as_slice()),
+                ([crate::app::Effect::KeyPress(a)], [crate::app::Effect::KeyRelease(b)]) if a == b
+            ));
+            assert!(app.release_all_buttons().is_empty());
+        }
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub fn reduce_profile_event(
                 Some(crate::domain::ModeTransition::Set(RuntimeMode::Active));
         }
         ProfileEvent::Removed => {
+            step.transition.effects = padjutsu.release_all_buttons();
             padjutsu.remove_workspace();
             step.transition.shell = Some(crate::domain::ShellTransition::Set(
                 padjutsu.current_shell(),
