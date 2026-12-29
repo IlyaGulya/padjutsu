@@ -4,6 +4,7 @@ mod api;
 mod cli;
 mod domain;
 mod gamepad_watchdog;
+mod launch_agent;
 mod logging;
 mod runner;
 #[cfg(target_os = "macos")]
@@ -96,7 +97,7 @@ fn main() -> process::ExitCode {
                 run_at_load: true,
             };
 
-            if let Err(e) = agent.write() {
+            if let Err(e) = launch_agent::write(&agent) {
                 print_error!("Failed to write agent: {}", e);
                 return process::ExitCode::FAILURE;
             }

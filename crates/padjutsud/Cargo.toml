@@ -26,6 +26,7 @@ thiserror = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 lunchctl = { workspace = true }
+plist = "1.7"
 log = { workspace = true }
 colored = { workspace = true }
 fern = { workspace = true }

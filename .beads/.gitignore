@@ -3,6 +3,9 @@
 *.db-journal
 *.db-shm
 *.db-wal
+*.db-wal-cert*
+*.db-fsqlite-*
+*.db.fsqlite-*
 
 # Lock and temporary files
 *.lock
